@@ -22,7 +22,7 @@ Run it from the root of a vLLM checkout:
     python stop_string_hits.py --store-aborted
 
 The last command treats FINISHED_ABORTED like the endings that store the decode
-window. It is for revisions with `_decode_window` that do not do so themselves.
+window. It is for 1a0eb39 and e834eed, which do not do so themselves.
 """
 
 import argparse
@@ -35,9 +35,6 @@ import torch
 from tests.v1.kv_connector.unit.offloading_connector import utils
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingWorkerMetadata,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
-    candidates,
 )
 from vllm.v1.kv_offload.base import LookupResult
 from vllm.v1.request import Request, RequestStatus
@@ -55,6 +52,11 @@ def create_vllm_config(**kwargs):
 
 def store_aborted() -> None:
     """Same effect as adding FINISHED_ABORTED to the list in `_decode_window`."""
+    # Both revisions are older than vLLM #77539, which moved this module.
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
+        candidates,
+    )
+
     decode_window = candidates._decode_window
 
     def decode_window_with_aborted(config, req_status, group_idx):
