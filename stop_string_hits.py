@@ -1,8 +1,13 @@
-"""Measure what the next turn loads after an answer that ended on a stop string.
+"""Measure what the next turn loads after an answer that was aborted.
 
 The output processor finds a stop string and aborts the request in the core. The
 offloading connector then sees FINISHED_ABORTED, and the core may have computed a few
 more tokens. The next turn repeats the prompt and the answer up to the stop string.
+
+With --client-abort the client stops the answer half way instead. The abort arrives up
+to three steps after the last token the client has seen, and the next turn repeats the
+prompt and what the client has seen. With --preempt the request is also preempted and
+resumed once in the middle of the answer.
 
 It runs random conversations one at a time, on the real AsyncScheduler and the real
 offloading connector scheduler from the unit tests, without a GPU. The GPU prefix
@@ -12,10 +17,12 @@ Run it from the root of a vLLM checkout:
 
     export PYTHONPATH=.
     python stop_string_hits.py
+    python stop_string_hits.py --client-abort
+    python stop_string_hits.py --client-abort --preempt
     python stop_string_hits.py --store-aborted
 
-The second command treats FINISHED_ABORTED like the endings that store the decode
-window. It needs a revision with `_decode_window`.
+The last command treats FINISHED_ABORTED like the endings that store the decode
+window. It is for revisions with `_decode_window` that do not do so themselves.
 """
 
 import argparse
@@ -96,17 +103,26 @@ def run_turn(
     request: Request | None = None,
     stop_after: int = 0,
     abort_delay: int = 0,
+    preempt_after: int | None = None,
 ) -> None:
     """Step until nothing is left, with one step always in flight.
 
     With a request, abort it `abort_delay` steps after its output reached
-    `stop_after` tokens, the last of which completes the stop string.
+    `stop_after` tokens. For a stop string, the last of them completes it.
+    `preempt_after` output tokens, the request is preempted once.
     """
     scheduler, connector = runner.scheduler, runner.connector_scheduler
     previous_step = None
     steps_to_abort = None
     for _ in range(MAX_STEPS):
         if request is not None and not request.is_finished():
+            if preempt_after is not None and request.num_output_tokens >= preempt_after:
+                preempt_after = None
+                try:
+                    scheduler.reset_prefix_cache(reset_running_requests=True)
+                except RuntimeError:
+                    # A store job still holds pages. The request is preempted anyway.
+                    pass
             if steps_to_abort is None and request.num_output_tokens >= stop_after:
                 steps_to_abort = abort_delay
             if steps_to_abort == 0:
@@ -129,7 +145,9 @@ def run_turn(
     raise RuntimeError(f"Not done after {MAX_STEPS} steps")
 
 
-def measure(window: int, conversations: int) -> None:
+def measure(
+    window: int, conversations: int, client_abort: bool = False, preempt: bool = False
+) -> None:
     layout: dict[str, Any] = dict(
         block_size=BLOCK_SIZE, num_kv_heads=1, head_size=1, dtype=torch.float32
     )
@@ -173,18 +191,23 @@ def measure(window: int, conversations: int) -> None:
     for i in range(conversations):
         prompt = [i * 10_000 + j for j in range(rng.randint(1, 260))]
         answer_len = rng.randint(1, 260)
-        stop_string_len = rng.randint(1, 3)
-        abort_delay = rng.randint(0, 1)
+        stop_string_len = 0 if client_abort else rng.randint(1, 3)
+        abort_delay = rng.randint(0, 3 if client_abort else 1)
+        preempt_after = rng.randint(1, answer_len) if preempt else None
         output = [i * 10_000 + 5000 + j for j in range(answer_len + 20)]
         runner.new_request(token_ids=prompt)
         request = scheduler.requests[str(runner.req_id)]
         stop_after = answer_len + stop_string_len
-        run_turn(runner, iter(output), request, stop_after, abort_delay)
+        run_turn(
+            runner, iter(output), request, stop_after, abort_delay, preempt_after
+        )
         assert request.status is RequestStatus.FINISHED_ABORTED
+        assert request.num_preemptions == preempt
 
         scheduler.reset_prefix_cache()
         matched.clear()
-        shared = prompt + output[:answer_len]
+        # A preemption drops the token in flight, so read what was really said.
+        shared = prompt + list(request.output_token_ids)[:answer_len]
         runner.new_request(token_ids=shared + [i * 10_000 + 9000 + j for j in range(5)])
         run_turn(runner, iter([utils.EOS_TOKEN_ID, 0, 0, 0]))
         scheduler.reset_prefix_cache()
@@ -201,7 +224,7 @@ def measure(window: int, conversations: int) -> None:
         f"window {window}: {loaded} of {possible} aligned tokens "
         f"({loaded / possible:.1%}); {short} of {conversations} next turns load less "
         f"than they could, in {one_block_late} of them the core had crossed the next "
-        "block boundary after the stop string"
+        f"block boundary after the {'seen part' if client_abort else 'stop string'}"
     )
 
 
@@ -209,12 +232,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--conversations", type=int, default=200)
     parser.add_argument("--store-aborted", action="store_true")
+    parser.add_argument("--client-abort", action="store_true")
+    parser.add_argument("--preempt", action="store_true")
     args = parser.parse_args()
     utils.create_vllm_config = create_vllm_config
     if args.store_aborted:
         store_aborted()
     for window in (64, 512):
-        measure(window, args.conversations)
+        measure(window, args.conversations, args.client_abort, args.preempt)
 
 
 if __name__ == "__main__":

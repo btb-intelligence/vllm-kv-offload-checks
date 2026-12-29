@@ -1,0 +1,94 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+index bde38d5ded..f57b4f3e99 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+@@ -2412,6 +2412,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
+                         if start >= end:
+                             continue
+                         block_ids = group_state.block_ids
++                        if write_candidates.isdisjoint(block_ids[start:end]):
++                            continue
+                         for j in range(start, end):
+                             if block_ids[j] in write_candidates:
+                                 block_ids[j] = 0
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py
+index b654a13398..d4b283ddff 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py
+@@ -25,6 +25,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
+     RSWAManager,
+     SingleTypeKVCacheManager,
+     SlidingWindowManager,
++    SparseSlidingWindowManager,
+ )
+ from vllm.v1.kv_cache_interface import KVCacheConfig, ManagerConfig
+ from vllm.v1.kv_offload.base import (
+@@ -68,6 +69,9 @@ class GroupOffloadConfig(NamedTuple):
+     requires_cow_source: bool = False
+     # Blocks at the end of each stored chunk that must be readable by a hit.
+     required_suffix_blocks: int = 0
++    # Blocks between the boundaries at which a request can store its last decode
++    # window when it ends. None: the group never stores one.
++    decode_window_alignment: int | None = None
+ 
+     @property
+     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
+@@ -225,6 +229,16 @@ class SchedulerOffloadConfig(NamedTuple):
+                     kv_cache_group.sliding_window_reach + max_hit_shift,
+                     tokens_per_block,
+                 )
++            decode_window_alignment = None
++            if (
++                alignment_tokens is not None
++                and alignment_tokens % tokens_per_block == 0
++                and spec.blocks_per_chunk == 1
++                and not spec.offload_prompt_only
++                and kv_cache_group.manager_cls
++                in (SlidingWindowManager, SparseSlidingWindowManager)
++            ):
++                decode_window_alignment = alignment_tokens // tokens_per_block
+             kv_group_configs_list.append(
+                 GroupOffloadConfig(
+                     group_idx=group_id,
+@@ -232,6 +246,7 @@ class SchedulerOffloadConfig(NamedTuple):
+                     tokens_per_chunk=tokens_per_chunk,
+                     hashes_per_chunk=tokens_per_chunk // spec.tokens_per_hash,
+                     required_suffix_blocks=required_suffix_blocks,
++                    decode_window_alignment=decode_window_alignment,
+                     sliding_window_size_in_chunks=group.sliding_window_size_in_chunks,
+                     block_size=kv_cache_group.block_size,
+                     manager_config=kv_cache_group.manager_config,
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/candidates.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/candidates.py
+index 093685dd5c..8a7403629f 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/candidates.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/store_triggers/candidates.py
+@@ -19,10 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
+ )
+ from vllm.v1.core.kv_cache_coordinator import replay_boundaries
+ from vllm.v1.core.sched.output import SchedulerOutput
+-from vllm.v1.core.single_type_kv_cache_manager import (
+-    SlidingWindowManager,
+-    SparseSlidingWindowManager,
+-)
++from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+ from vllm.v1.kv_offload.base import (
+     GPULoadStoreSpec,
+     LoadStoreSpec,
+@@ -475,15 +472,8 @@ def _decode_window(
+     """Bound the running reuse scan and identify the window to store at finish."""
+     group = config.kv_group_configs[group_idx]
+     req = req_status.req
+-    if (
+-        config.offload_prompt_only
+-        or config.blocks_per_chunk != 1
+-        or group.manager_cls not in (SlidingWindowManager, SparseSlidingWindowManager)
+-        or req.resumable
+-    ):
+-        return None
+-    alignment = _final_swa_alignment_blocks(config, group)
+-    if alignment is None:
++    alignment = group.decode_window_alignment
++    if alignment is None or req.resumable:
+         return None
+     running = req.status is RequestStatus.RUNNING
+     if not running and req.status not in (

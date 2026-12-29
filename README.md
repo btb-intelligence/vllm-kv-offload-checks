@@ -2,12 +2,14 @@
 
 Four programs behind our comments in [vllm-project/vllm#78273](https://github.com/vllm-project/vllm/pull/78273). That change stores the last sliding window of an answer, so the next turn of the conversation can load it instead of computing it again.
 
-| program | question | result at e834eed |
+| program | question | result at 270aab3 |
 |---|---|---|
-| `check_stored_pages.py` | Does the connector ever store a GPU page that already holds something else? | No: 980,325 stored pages in 1,400 random batches, no mismatch |
+| `check_stored_pages.py` | Does the connector ever store a GPU page that already holds something else? | No: 985,668 stored pages in 1,400 random batches with 6,031 aborted requests, no mismatch |
 | `next_turn_hits.py` | How much of a conversation does its next turn load? | Every aligned token if both kinds of blocks have the same size, also after a preemption |
-| `stop_string_hits.py` | And after an answer that ended on a stop string? | 47% of the aligned tokens, as before the change; 94% if aborted requests store their window too |
-| `time_update_req_states.py` | What does the connector cost per decode step? | No more than before the change |
+| `stop_string_hits.py` | And after an answer that was aborted? | 94% of the aligned tokens after a stop string, 97% if the client stopped the answer; 47% and 50% on main |
+| `time_update_req_states.py` | What does the connector cost per decode step? | See below |
+
+**Revisions.** 270aab3 is the pull request rebased onto d43e2044, "main" here. The earlier revisions 1a0eb39 and e834eed start from 5c813964.
 
 **How to run.** From the root of a vLLM checkout where the offloading unit tests run:
 
@@ -18,19 +20,20 @@ python path/to/check_stored_pages.py --seeds 2001 2300 --late-hashes
 python path/to/check_stored_pages.py --seeds 1 200 --cut-scan 4
 python path/to/next_turn_hits.py
 python path/to/stop_string_hits.py
-python path/to/stop_string_hits.py --store-aborted
+python path/to/stop_string_hits.py --client-abort
+python path/to/stop_string_hits.py --client-abort --preempt
 python path/to/time_update_req_states.py --requests 1000 --window 4096 --groups 1
 ```
 
 **What it ran on.** Python 3.12 and torch 2.14 on a Ryzen 9 7950X3D, without a GPU and without model weights. The programs drive the real scheduler and the real offloading connector through vLLM's own unit-test harness. The offloading manager is the mock from that harness. Everything together takes about ten minutes.
 
-**What a result means.** No mismatch means that every page the connector chose to store still held the tokens its key promises. The last `check_stored_pages.py` command ends the scan of a running request one block too early, to show that the check can fail: it finds wrong pages in 147 of 200 batches.
+**What a result means.** No mismatch means that every page the connector chose to store still held the tokens its key promises. The last `check_stored_pages.py` command ends the scan of a running request one block too early, to show that the check can fail: it finds wrong pages in 148 of 200 batches.
 
 ## The next turn
 
-60 random conversations per setup, one at a time, with prompts and answers of 1 to 260 tokens. The GPU prefix cache is reset before the second turn, so only offloaded tokens can hit. The numbers are shares of the most that block alignment allows.
+60 random conversations per setup, one at a time, with prompts and answers of 1 to 260 tokens. The GPU prefix cache is reset before the second turn, so only offloaded tokens can hit. The numbers are shares of the most that block alignment allows. main gives the same shares as the earlier merge base, 270aab3 the same as e834eed.
 
-| full-attention blocks | sliding-window blocks | window | merge base | 1a0eb39 | e834eed |
+| full-attention blocks | sliding-window blocks | window | main | 1a0eb39 | 270aab3 |
 |---:|---:|---:|---:|---:|---:|
 | 16 tokens | 16 tokens | 64 or 512 tokens | 50% | 100% | 100% |
 | 16, preempted in the middle of the answer | 16 | 64 | 75% | 75% | 100% |
@@ -40,42 +43,51 @@ python path/to/time_update_req_states.py --requests 1000 --window 4096 --groups 
 
 With larger full-attention blocks, part of the window is often reused before the answer ends. The connector then skips that window, as the documentation in the pull request says.
 
-## After a stop string
+## After an abort
 
-The output processor finds a stop string and aborts the request in the core, so the connector sees `FINISHED_ABORTED`. @sohom-cs [pointed this out](https://github.com/vllm-project/vllm/pull/78273#pullrequestreview-6540315593). 200 random conversations, 16-token blocks, stop strings of 1 to 3 tokens, the abort arriving at once or one step later:
+The output processor finds a stop string and aborts the request in the core, so the connector sees `FINISHED_ABORTED`. @sohom-cs [pointed this out](https://github.com/vllm-project/vllm/pull/78273#pullrequestreview-6540315593), and since 270aab3 the window is stored then as well. A client that stops the answer ends in the same way. 200 random conversations per row, 16-token blocks. The next turn repeats the answer up to the stop string, or as much of it as the client has seen.
 
-| window | merge base | e834eed | e834eed, aborted requests store their window too |
-|---:|---:|---:|---:|
-| 64 tokens | 47% | 47% | 94% |
-| 512 tokens | 47% | 47% | 100% |
+| the answer ended by | window | main and e834eed | 270aab3 |
+|---|---:|---:|---:|
+| a stop string of 1 to 3 tokens, the abort at once or one step later | 64 tokens | 47% | 94% |
+| the same | 512 tokens | 47% | 100% |
+| the client, the abort up to three steps later | 64 tokens | 50% | 97% |
+| the same | 512 tokens | 50% | 99.9% |
+| the client, after a preemption in the middle of the answer | 64 tokens | 73% | 99% |
+| the same | 512 tokens | 73% | 99.8% |
 
-In 19 of the 200 conversations with the shorter window, the tokens computed after the stop string cross the next block boundary. The stored window then ends one block past the point where the next turn resumes. On a live server the abort may take longer to arrive, so the share will differ.
-
-With `RequestStatus.FINISHED_ABORTED` added to the list in `_decode_window`, `check_stored_pages.py` still finds no mismatch: 985,668 stored pages in the same 1,400 batches, with 6,031 aborted requests.
+What is missing with the shorter window comes from tokens computed after the point where the next turn resumes. In 19 of the 200 conversations with a stop string they cross the next block boundary, and the stored window ends one block too late. On a live server the abort may take longer to arrive, so the share will differ. A few conversations stop right after the last token of a block: that token was not computed yet, so its block cannot be stored.
 
 ## Time per decode step
 
-Median `build_connector_meta` per decode step over 160 steps, one thread. The three revisions ran one after another, at least 11 rounds per row. Each number is the middle of the five quietest rounds, picked by how many other threads were running, not by the result. The merge base is 5c813964.
+Median `build_connector_meta` per decode step in ms. The first table is the benchmark from the description of the pull request on this machine, middle of nine runs. The three revisions took turns, and all six fingerprints of the store jobs match the ones the author published.
 
-| running requests | sliding-window groups | merge base | 1a0eb39 | e834eed |
+| running requests | sliding windows, tokens | main | 270aab3 | 270aab3 with `shortcuts.diff` |
 |---:|---|---:|---:|---:|
-| 1,000 | one, 256 blocks (Gemma 2 9B) | 11 ms | 20 ms | 8 ms |
-| 1,000 | six, 64 blocks each (Gemma 3 27B) | 26 ms | 53 ms | 21 ms |
+| 64 | 6 × 512 | 0.89 | 1.17 | 0.97 |
+| 16 | 1 × 128 | 0.06 | 0.05 | 0.05 |
+| 64 | 64, 512, 1024 | 0.55 | 0.68 | 0.57 |
 
-For fewer requests, use the benchmark in the description of the pull request. On this machine, idle, it gives (median ms per step, middle of five runs):
+`shortcuts.diff` changes two things and no result: every check on this page gives the same output with it, byte for byte.
 
-| running requests | sliding windows, tokens | merge base | 1a0eb39 | e834eed |
-|---:|---|---:|---:|---:|
-| 64 | 6 × 512 | 1.26 | 2.92 | 1.20 |
-| 16 | 1 × 128 | 0.11 | 0.11 | 0.07 |
-| 64 | 64, 512, 1024 | 0.82 | 1.63 | 0.71 |
+- The scan of a running request skips the loop over its pages if none of them is written in this step (`isdisjoint`).
+- The conditions of `_decode_window` that never change, such as the alignment, are computed once per group when the connector starts.
 
-All nine fingerprints of the store jobs match the ones the author published.
+The second table has more requests, 160 steps per run:
+
+| running requests | sliding-window groups | main | 270aab3 |
+|---:|---|---:|---:|
+| 1,000 | one, 256 blocks (Gemma 2 9B) | 9 | 8 |
+| 1,000 | six, 64 blocks each (Gemma 3 27B) | 22 | 24 |
+
+Each number is the middle of the five quietest rounds, picked by how many other threads were running, not by the result. In both rows the five rounds of the two revisions overlap.
+
+For the revisions before the rebase, see [our earlier comment](https://github.com/vllm-project/vllm/pull/78273#issuecomment-8179903244).
 
 ## What this does not show
 
 - Nothing here ran on a GPU. The copies themselves are not tested, and the time a live server spends per step is not measured.
 - `check_stored_pages.py` uses blocks of 4 to 16 tokens, windows of 5 to 31 tokens and at most eight running requests. It does not cover speculative decoding, apart from hashes that arrive late, or decode context parallelism.
-- The shares in the next-turn and stop-string tables depend on the lengths of the prompts and the answers.
+- The shares in the next-turn and abort tables depend on the lengths of the prompts and the answers.
 
 Parts of `check_stored_pages.py` and `stop_string_hits.py` follow `RequestRunner._run()` from vLLM's unit tests (Apache-2.0).
