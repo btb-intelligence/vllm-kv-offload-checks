@@ -2,14 +2,14 @@
 
 Four programs behind our comments in [vllm-project/vllm#78273](https://github.com/vllm-project/vllm/pull/78273). That change stores the last sliding window of an answer, so the next turn of the conversation can load it instead of computing it again.
 
-| program | question | result at 270aab3 |
+| program | question | result at 7c80789 |
 |---|---|---|
 | `check_stored_pages.py` | Does the connector ever store a GPU page that already holds something else? | No: 985,668 stored pages in 1,400 random batches with 6,031 aborted requests, no mismatch |
 | `next_turn_hits.py` | How much of a conversation does its next turn load? | Every aligned token if both kinds of blocks have the same size, also after a preemption |
 | `stop_string_hits.py` | And after an answer that was aborted? | 94% of the aligned tokens after a stop string, 97% if the client stopped the answer; 47% and 50% on main |
 | `time_update_req_states.py` | What does the connector cost per decode step? | See below |
 
-**Revisions.** 270aab3 is the pull request rebased onto d43e2044, "main" here. The earlier revisions 1a0eb39 and e834eed start from 5c813964.
+**Revisions.** 7c80789 is the pull request rebased onto 2cf11e06, "main" here. 270aab3 starts from d43e2044, the earlier revisions 1a0eb39 and e834eed from 5c813964. All checks on this page print the same for 7c80789 as for 270aab3, byte for byte. Only the time per step differs. The programs run before and after [the move of the scheduler modules](https://github.com/vllm-project/vllm/pull/77539).
 
 **How to run.** From the root of a vLLM checkout where the offloading unit tests run:
 
@@ -31,9 +31,9 @@ python path/to/time_update_req_states.py --requests 1000 --window 4096 --groups 
 
 ## The next turn
 
-60 random conversations per setup, one at a time, with prompts and answers of 1 to 260 tokens. The GPU prefix cache is reset before the second turn, so only offloaded tokens can hit. The numbers are shares of the most that block alignment allows. main gives the same shares as the earlier merge base, 270aab3 the same as e834eed.
+60 random conversations per setup, one at a time, with prompts and answers of 1 to 260 tokens. The GPU prefix cache is reset before the second turn, so only offloaded tokens can hit. The numbers are shares of the most that block alignment allows. main gives the same shares as the earlier merge bases, 7c80789 and 270aab3 the same as e834eed.
 
-| full-attention blocks | sliding-window blocks | window | main | 1a0eb39 | 270aab3 |
+| full-attention blocks | sliding-window blocks | window | main | 1a0eb39 | 7c80789 |
 |---:|---:|---:|---:|---:|---:|
 | 16 tokens | 16 tokens | 64 or 512 tokens | 50% | 100% | 100% |
 | 16, preempted in the middle of the answer | 16 | 64 | 75% | 75% | 100% |
@@ -47,7 +47,7 @@ With larger full-attention blocks, part of the window is often reused before the
 
 The output processor finds a stop string and aborts the request in the core, so the connector sees `FINISHED_ABORTED`. @sohom-cs [pointed this out](https://github.com/vllm-project/vllm/pull/78273#pullrequestreview-6540315593), and since 270aab3 the window is stored then as well. A client that stops the answer ends in the same way. 200 random conversations per row, 16-token blocks. The next turn repeats the answer up to the stop string, or as much of it as the client has seen.
 
-| the answer ended by | window | main and e834eed | 270aab3 |
+| the answer ended by | window | main and e834eed | 7c80789 |
 |---|---:|---:|---:|
 | a stop string of 1 to 3 tokens, the abort at once or one step later | 64 tokens | 47% | 94% |
 | the same | 512 tokens | 47% | 100% |
@@ -60,20 +60,26 @@ What is missing with the shorter window comes from tokens computed after the poi
 
 ## Time per decode step
 
-Median `build_connector_meta` per decode step in ms. The first table is the benchmark from the description of the pull request on this machine, middle of nine runs. The three revisions took turns, and all six fingerprints of the store jobs match the ones the author published.
+Median `build_connector_meta` per decode step in ms. The first table is the benchmark from the description of the pull request on this machine, middle of nine runs. The four versions took turns, and all six fingerprints of the store jobs match the ones the author published. "270aab3, rebased" is d370315, the commit before 7c80789.
 
-| running requests | sliding windows, tokens | main | 270aab3 | 270aab3 with `shortcuts.diff` |
-|---:|---|---:|---:|---:|
-| 64 | 6 × 512 | 0.89 | 1.17 | 0.97 |
-| 16 | 1 × 128 | 0.06 | 0.05 | 0.05 |
-| 64 | 64, 512, 1024 | 0.55 | 0.68 | 0.57 |
+| running requests | sliding windows, tokens | main | 270aab3, rebased | 7c80789 | 7c80789 with `isdisjoint` |
+|---:|---|---:|---:|---:|---:|
+| 64 | 6 × 512 | 0.88 | 1.17 | 0.98 | 0.92 |
+| 16 | 1 × 128 | 0.06 | 0.05 | 0.05 | 0.05 |
+| 64 | 64, 512, 1024 | 0.55 | 0.67 | 0.58 | 0.54 |
 
-`shortcuts.diff` changes two things and no result: every check on this page gives the same output with it, byte for byte.
+The last column adds one shortcut in `scheduler.py`: the scan of a running request skips the loop over its pages if none of them is written in this step. The pull request leaves it out, because it copies the scanned part of the block list. The times here include that copy. Every check on this page gives the same output with it, byte for byte.
 
-- The scan of a running request skips the loop over its pages if none of them is written in this step (`isdisjoint`).
-- The conditions of `_decode_window` that never change, such as the alignment, are computed once per group when the connector starts.
+```diff
+                         block_ids = group_state.block_ids
++                        if write_candidates.isdisjoint(block_ids[start:end]):
++                            continue
+                         for j in range(start, end):
+```
 
-The second table has more requests, 160 steps per run:
+`shortcuts.diff` is for 270aab3. It has this shortcut and computes, once per group, the conditions of `_decode_window` that never change. 7c80789 does the second part itself. For the numbers at 270aab3, see [our comment](https://github.com/vllm-project/vllm/pull/78273#issuecomment-8185025108).
+
+The second table has more requests, 160 steps per run. It was measured at 270aab3 on d43e2044:
 
 | running requests | sliding-window groups | main | 270aab3 |
 |---:|---|---:|---:|
