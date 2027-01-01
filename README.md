@@ -1,6 +1,6 @@
 # Checks for vLLM's KV offloading with sliding windows
 
-Four programs behind our comments in [vllm-project/vllm#78273](https://github.com/vllm-project/vllm/pull/78273). That change stores the last sliding window of an answer, so the next turn of the conversation can load it instead of computing it again.
+Programs behind our comments in [vllm-project/vllm#78273](https://github.com/vllm-project/vllm/pull/78273) and [#79438](https://github.com/vllm-project/vllm/pull/79438). The first change stores the last sliding window of an answer, so the next turn of the conversation can load it instead of computing it again.
 
 | program | question | result at 7c80789 |
 |---|---|---|
@@ -8,6 +8,7 @@ Four programs behind our comments in [vllm-project/vllm#78273](https://github.co
 | `next_turn_hits.py` | How much of a conversation does its next turn load? | Every aligned token if both kinds of blocks have the same size, also after a preemption |
 | `stop_string_hits.py` | And after an answer that was aborted? | 94% of the aligned tokens after a stop string, 97% if the client stopped the answer; 47% and 50% on main |
 | `time_update_req_states.py` | What does the connector cost per decode step? | See below |
+| `second_turn_ttft.py` | What does the next turn gain on a live server? | Token counts [below](#on-a-live-server), no GPU times yet |
 
 **Revisions.** 7c80789 is the pull request rebased onto 2cf11e06, "main" here. 270aab3 starts from d43e2044, the earlier revisions 1a0eb39 and e834eed from 5c813964. All checks on this page print the same for 7c80789 as for 270aab3, byte for byte. Only the time per step differs. The programs run before and after [the move of the scheduler modules](https://github.com/vllm-project/vllm/pull/77539).
 
@@ -25,7 +26,9 @@ python path/to/stop_string_hits.py --client-abort --preempt
 python path/to/time_update_req_states.py --requests 1000 --window 4096 --groups 1
 ```
 
-**What it ran on.** Python 3.12 and torch 2.14 on a Ryzen 9 7950X3D, without a GPU and without model weights. The programs drive the real scheduler and the real offloading connector through vLLM's own unit-test harness. The offloading manager is the mock from that harness. Everything together takes about ten minutes.
+`second_turn_ttft.py` runs on its own, see [On a live server](#on-a-live-server).
+
+**What it ran on.** Python 3.12 and torch 2.14 on a Ryzen 9 7950X3D, without a GPU and without model weights. The first four programs drive the real scheduler and the real offloading connector through vLLM's own unit-test harness. The offloading manager is the mock from that harness. The four together take about ten minutes.
 
 **What a result means.** No mismatch means that every page the connector chose to store still held the tokens its key promises. The last `check_stored_pages.py` command ends the scan of a running request one block too early, to show that the check can fail: it finds wrong pages in 148 of 200 batches.
 
@@ -57,6 +60,39 @@ The output processor finds a stop string and aborts the request in the core, so 
 | the same | 512 tokens | 73% | 99.8% |
 
 What is missing with the shorter window comes from tokens computed after the point where the next turn resumes. In 19 of the 200 conversations with a stop string they cross the next block boundary, and the stored window ends one block too late. On a live server the abort may take longer to arrive, so the share will differ. A few conversations stop right after the last token of a block: that token was not computed yet, so its block cannot be stored.
+
+## On a live server
+
+`second_turn_ttft.py` is for [vllm-project/vllm#79438](https://github.com/vllm-project/vllm/pull/79438), which stores the window with a positive `prefix_cache_retention_interval` too. It starts `vllm serve`, runs random conversations of two turns with `/reset_prefix_cache` between them, and times the first token of the second turn. That takes one command per build, and `compare` pairs the conversations; the commands are at the top of the file. We have not timed anything on a GPU yet.
+
+Everything except the times can be checked without a GPU. `without_gpu/` holds a plugin that runs the `OffloadingConnector` on vLLM's CPU backend, with host memory in place of the device, and a script that writes a tiny random model with the layer layout of gpt-oss: every other layer has a 128-token window.
+
+```
+pip install path/to/without_gpu        # next to a CPU build of vLLM
+python path/to/without_gpu/tiny_model.py tiny
+python path/to/second_turn_ttft.py run --label pr_1 --model ./tiny --cpu-gib 2 --token-range 8 2000 \
+    --conversations 100 --concurrency 1 --fill-concurrency 1 --reply 16 --cold -- \
+    --dtype float32 --block-size 32 --max-num-seqs 32
+```
+
+Tokens the second turn computes, on average over 100 conversations of 1,157 tokens. 49 is the least possible: the new question and the last partial block. "main" is 11fe4db, the pull request is 8d7eaa6.
+
+| first turns | retention interval | main | #79438 |
+|---|---:|---:|---:|
+| one at a time | 0 | 49 | 49 |
+| one at a time | 256 | 148 | 49 |
+| one at a time | 1,024 | 419 | 49 |
+| 32 clients, 8 slots | 0 | 580 | 580 |
+| 32 clients, 8 slots | 256 | 148 | 138 |
+| 32 clients, 8 slots | 1,024 | 419 | 377 |
+
+The second pair of 100 conversations we tried says the same: 155 on main and 48 with the pull request one at a time, 155 and 141 with 32 clients, all at an interval of 256.
+
+With 32 clients the order of the requests is not fixed, so those rows move a little from run to run: a repeat on main at an interval of 0 gave 573 tokens and 91 conversations instead of 580 and 92.
+
+What comes back from the tier is right. With `--cold` the second turns run again with both caches empty, and all 100 give the same 16 tokens. With `HOST_TIER_BREAK=1`, which returns zeros from the tier, none do.
+
+Once requests wait for a slot, most conversations lose the window again. A finished request frees its pages at once. The next step gives them to a waiting request before the connector stores the window, and the connector skips a window with a page missing. This is not specific to #79438: with an interval of 0 it happens to 92 of the 100 conversations. Use `--fill-concurrency 32 -- --max-num-seqs 8` to see it.
 
 ## Time per decode step
 
@@ -92,7 +128,8 @@ For the revisions before the rebase, see [our earlier comment](https://github.co
 
 ## What this does not show
 
-- Nothing here ran on a GPU. The copies themselves are not tested, and the time a live server spends per step is not measured.
+- Nothing here ran on a GPU. The GPU copies themselves are not tested, and the time a live server spends per step is not measured.
+- The live-server table comes from one tiny random model, blocks of 32 tokens and synchronous scheduling, which is all the CPU backend offers. On a GPU the share of lost windows will differ.
 - `check_stored_pages.py` uses blocks of 4 to 16 tokens, windows of 5 to 31 tokens and at most eight running requests. It does not cover speculative decoding, apart from hashes that arrive late, or decode context parallelism.
 - The shares in the next-turn and abort tables depend on the lengths of the prompts and the answers.
 
